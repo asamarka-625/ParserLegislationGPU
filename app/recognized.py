@@ -1,5 +1,5 @@
 # Внешние зависимости
-from typing import Optional, List
+from typing import Optional
 from PIL import Image
 from pdf2image import convert_from_bytes
 import easyocr
@@ -152,95 +152,67 @@ class RecognizedOCR:
                 mag_ratio=1.0  # Без увеличения
             )
 
-            return self._parse_easyocr_results_fast(results, page_num)
+            return self._reconstruct_text(results)
 
         except Exception as e:
             config.logger.error(f"EasyOCR ошибка на странице {page_num + 1}: {e}")
             return ""
 
-    def _parse_easyocr_results_fast(self, results, page_num: int) -> str:
-        """Быстрая обработка результатов EasyOCR"""
-        if not results:
-            config.logger.info(f"Текст не найден на странице {page_num + 1}")
-            return ""
+    def _reconstruct_text(self, result) -> str:
+        """
+        Основной метод для восстановления текста из координат слов
+        """
+        # Группируем слова в строки
+        lines = self._group_into_lines(result)
 
-        try:
-            valid_lines = []
-            total_confidence = 0
+        reconstructed_lines = (
+            ' '.join(word['text'] for word in sorted(line, key=lambda w: w['left']))
+            for line in lines
+        )
 
-            for result in results:
-                try:
-                    if len(result) == 3:
-                        bbox, text, confidence = result
-                    elif len(result) == 2:
-                        bbox, text = result
-                        confidence = 0.7  # Понизил значение по умолчанию
-                    else:
-                        continue
+        return '\n'.join(reconstructed_lines)
 
-                    text = str(text).strip() if text else ""
+    def _group_into_lines(self, results):
+        """Группирует слова в строки на основе Y-координат"""
+        word_data = []
 
-                    # Более низкий порог уверенности для скорости
-                    if confidence >= 0.5 and len(text) >= 1:  # Снизил требования
-                        valid_lines.append({
-                            'text': text,
-                            'confidence': confidence,
-                            'bbox': bbox
-                        })
-                        total_confidence += confidence
+        for result in results:
+            if len(result) >= 2:
+                bbox, text = result[0], result[1]
 
-                except Exception as e:
-                    continue  # Пропускаем ошибки для скорости
+                # Получаем координаты bounding box
+                points = np.array(bbox)
 
-            if valid_lines:
-                # Быстрое восстановление структуры
-                final_text = self._fast_reconstruct_structure(valid_lines)
+                left = points[0][0]
+                top = points[0][1]
+                right = points[2][0]
+                bottom = points[2][1]
 
-                avg_confidence = total_confidence / len(valid_lines)
-                config.logger.info(
-                    f"Страница {page_num + 1}: {len(valid_lines)} строк, уверенность: {avg_confidence:.3f}")
+                word_data.append({
+                    "text": text.strip(),
+                    "left": left,
+                    "right": right,
+                    "top": top,
+                    "bottom": bottom,
+                    "avg_y": (top + bottom) / 2
+                })
 
-                return final_text
+        sorted_words = sorted(word_data, key=lambda w: w["avg_y"])
+        lines = []
+        current_line = [sorted_words[0]]
+        current_y = sorted_words[0]["avg_y"]
+
+        for word in sorted_words[1:]:
+            # Если слово находится достаточно близко по Y, добавляем в текущую строку
+            if abs(word["avg_y"] - current_y) <= self.y_tolerance:
+                current_line.append(word)
             else:
-                return ""
+                # Начинаем новую строку
+                lines.append(current_line)
+                current_line = [word]
+                current_y = word["avg_y"]
 
-        except Exception as e:
-            config.logger.error(f"Ошибка парсинга результатов EasyOCR: {e}")
-            return ""
+        if current_line:
+            lines.append(current_line)
 
-    @staticmethod
-    def _fast_reconstruct_structure(lines_data: List[dict]) -> str:
-        """Быстрое восстановление структуры документа"""
-        if not lines_data:
-            return ""
-
-        try:
-            # Быстрая сортировка
-            lines_data.sort(key=lambda x: x['bbox'][0][1])
-
-            paragraphs = []
-            current_block = []
-            previous_bottom = None
-
-            for line in lines_data:
-                bbox = line['bbox']
-                current_top = bbox[0][1]
-
-                if previous_bottom is not None and current_top - previous_bottom > 20:  # Уменьшил отступ
-                    if current_block:
-                        paragraph_text = ' '.join(current_block)
-                        paragraphs.append(paragraph_text)
-                        current_block = []
-
-                current_block.append(line['text'])
-                previous_bottom = bbox[2][1]
-
-            if current_block:
-                paragraph_text = ' '.join(current_block)
-                paragraphs.append(paragraph_text)
-
-            return '\n\n'.join(paragraphs)
-
-        except:
-            # Возвращаем простой текст в случае ошибки
-            return ' '.join(item['text'] for item in lines_data)
+        return lines
