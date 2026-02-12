@@ -1,7 +1,5 @@
 x-worker-template: &worker-template
-  build:
-    context: .
-    dockerfile: Dockerfile.recognized
+  build: .
   command: ["python", "run_recognition.py"]
   environment:
     - CUDA_VISIBLE_DEVICES=0
@@ -20,9 +18,7 @@ x-worker-template: &worker-template
 
 services:
   parser:
-    build:
-      context: .
-      dockerfile: Dockerfile.parser
+    build: .
     command: ["python", "run_parser.py"]
     env_file:
       - .env
