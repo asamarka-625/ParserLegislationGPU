@@ -1,4 +1,5 @@
 # Внешние зависимости
+from typing import Optional, List
 from PIL import Image
 from pdf2image import convert_from_bytes
 import easyocr
@@ -25,7 +26,7 @@ class RecognizedOCR:
 
             # Инициализация EasyOCR для русского языка с оптимизацией для GPU
             self.reader = easyocr.Reader(
-                ['ru', 'en'],  # русский и английский языки
+                ["ru", "en"],  # русский и английский языки
                 gpu=use_gpu,
                 download_enabled=True,
                 model_storage_directory=None,
@@ -45,40 +46,61 @@ class RecognizedOCR:
         except Exception as e:
             config.logger.error(f"Ошибка инициализации EasyOCR: {e}")
 
-    def extract_text_from_pdf_bytes(self, pdf_bytes: bytes):
-        if self.reader is None:
-            config.logger.error("EasyOCR не инициализирован")
+    def extract_text_from_pdf_bytes(self, pdf_bytes: bytes) -> Optional[str]:
+        """Основной метод извлечения текста из PDF"""
+        try:
+            if self.reader is None:
+                config.logger.error("EasyOCR не инициализирован")
+                return None
+
+            return self._extract_text_with_ocr_from_bytes(pdf_bytes)
+
+        except Exception as e:
+            config.logger.error(f"Ошибка при извлечении текста: {e}")
             return None
 
-        images = convert_from_bytes(
-            pdf_bytes,
-            dpi=250,  # Снизил DPI для скорости, качество остается хорошим
-            fmt="JPEG",
-            thread_count=4,  # Увеличил количество потоков
-            use_pdftocairo=True,  # Более быстрый рендерер
-            strict=False
-        )
+    def _extract_text_with_ocr_from_bytes(self, pdf_bytes: bytes) -> str:
+        """Конвертация PDF и обработка каждой страницы с оптимизацией для GPU"""
+        try:
+            config.logger.info("Конвертация PDF в изображения...")
 
-        all_text = []
-        for page_num, image in enumerate(images):
-            processed_image = self._fast_optimize_image(image)
+            # Конвертация PDF в изображения с оптимизированными параметрами
+            images = convert_from_bytes(
+                pdf_bytes,
+                dpi=250,  # Снизил DPI для скорости, качество остается хорошим
+                fmt="JPEG",
+                thread_count=4,  # Увеличил количество потоков
+                use_pdftocairo=True,  # Более быстрый рендерер
+                strict=False
+            )
 
-            img_np = np.array(processed_image)
+            all_text = []
 
-            result = self._ocr_worker(img_np)
-            if result:  # Проверяем, что результат не None
-                text = self._reconstruct_text(result)
-                all_text.append(text)
+            # Обрабатываем все изображения последовательно для максимальной скорости GPU
+            for i, image in enumerate(images):
+                config.logger.info(f"Обработка страницы {i + 1}/{len(images)}...")
 
-        return "\n".join(all_text)
+                # Быстрая оптимизация изображения
+                processed_image = self._fast_optimize_image(image)
+
+                # Распознавание текста с увеличенным batch_size
+                page_text = self._perform_ocr_easy_fast(processed_image, i)
+                if page_text.strip():
+                    all_text.append(f"--- Страница {i + 1} ---\n{page_text}")
+
+            return "\n\n".join(all_text)
+
+        except Exception as e:
+            config.logger.error(f"Ошибка OCR: {e}")
+            return ""
 
     @staticmethod
     def _fast_optimize_image(image: Image.Image) -> Image.Image:
         """Быстрая оптимизация изображения для GPU"""
         try:
-            # Быстрая конвертация в RGB
-            if image.mode != 'RGB':
-                image = image.convert('RGB')
+            # Быстрая конвертация в grayscale
+            if image.mode != 'L':
+                image = image.convert('L')
 
             original_width, original_height = image.size
 
@@ -104,95 +126,121 @@ class RecognizedOCR:
             config.logger.error(f"Ошибка оптимизации изображения: {e}")
             return image
 
-    def _ocr_worker(self, img_np):
+    def _perform_ocr_easy_fast(self, image: Image.Image, page_num: int) -> str:
+        """Быстрое распознавание текста с оптимизацией для GPU"""
         try:
-            result = self.reader.readtext(
-                img_np,
-                batch_size=16,  # Сколько частиц изображения обрабатывать за один раз
-                paragraph=False,  # Группировать слова в абзацы автоматически
+            # Быстрая конвертация в RGB
+            if image.mode != "RGB":
+                image = image.convert("RGB")
+
+            image_np = np.array(image)
+
+            # Оптимизированные параметры для мощной видеокарты
+            results = self.reader.readtext(
+                image_np,
+                batch_size=16,  # Увеличил для заполнения GPU
+                paragraph=False,  # Отключил для скорости, обработаем сами
                 detail=1,
-                # Возвращать полную информацию (координаты + уверенность) detail=0 - только текст (быстрее)
-                contrast_ths=0.3,  # Порог контраста для обнаружения текста
-                adjust_contrast=0.5,  # Насколько усиливать контраст изображения 0.5 - среднее усиление
-                width_ths=0.7,  # Максимальная ширина для объединения слов в строку
-                decoder="greedy",
-                # Алгоритм преобразования нейросетевых данных в текст: greedy: Быстрый, но менее точный; beamsearch: Медленнее, но точнее
-                # beamWidth=4, # Сколько вариантов текста рассматривать (только для beamsearch) При greedy: Игнорируется
-                min_size=10,  # Минимальный размер текста для распознавания (в пикселях)
-                text_threshold=0.6,  # Минимальная уверенность что это текст
-                link_threshold=0.6,  # Уверенность для соединения символов в слова
-                mag_ratio=1.0,  # Без увеличения
-                slope_ths=0.1,  # Допустимый наклон текста (в радианах) 0.1 - небольшой наклон разрешен
-                ycenter_ths=0.5,  # Допуск по вертикали для объединения в строки
-                height_ths=0.5,  # Допуск по высоте текста для объединения
-                add_margin=0.02  # Добавлять поля вокруг текста (2% от размера)
+                contrast_ths=0.1,  # Снизил пороги для большей чувствительности
+                adjust_contrast=0.5,
+                width_ths=0.7,
+                decoder="greedy",  # Более быстрый декодер
+                beamWidth=1,  # Минимальное значение для скорости
+                min_size=2,  # Минимальный размер текста
+                text_threshold=0.4,  # Более низкий порог
+                link_threshold=0.4,
+                mag_ratio=1.0  # Без увеличения
             )
 
-            return result
+            return self._parse_easyocr_results_fast(results, page_num)
 
         except Exception as e:
-            config.logger.error(f"Ошибка в ocr_worker: {e}")
-
-    def _reconstruct_text(self, result) -> str:
-        """
-        Основной метод для восстановления текста из координат слов
-        """
-        if not result:
+            config.logger.error(f"EasyOCR ошибка на странице {page_num + 1}: {e}")
             return ""
 
-        # Группируем слова в строки
-        lines = self._group_into_lines(result)
-        reconstructed_lines = (
-                    ' '.join(word['text'] for word in sorted(line, key=lambda w: w['left']))
-                    for line in lines
-                )
-
-        return '\n'.join(reconstructed_lines)
-
-    def _group_into_lines(self, results):
-        """Группирует слова в строки на основе Y-координат"""
+    def _parse_easyocr_results_fast(self, results, page_num: int) -> str:
+        """Быстрая обработка результатов EasyOCR"""
         if not results:
-            return []
+            config.logger.info(f"Текст не найден на странице {page_num + 1}")
+            return ""
 
-        word_data = []
+        try:
+            valid_lines = []
+            total_confidence = 0
 
-        for result in results:
-            if len(result) >= 2:
-                bbox, text = result[0], result[1]
+            for result in results:
+                try:
+                    if len(result) == 3:
+                        bbox, text, confidence = result
+                    elif len(result) == 2:
+                        bbox, text = result
+                        confidence = 0.7  # Понизил значение по умолчанию
+                    else:
+                        continue
 
-                # Получаем координаты bounding box
-                points = np.array(bbox)
+                    text = str(text).strip() if text else ""
 
-                left = points[0][0]
-                top = points[0][1]
-                right = points[2][0]
-                bottom = points[2][1]
+                    # Более низкий порог уверенности для скорости
+                    if confidence >= 0.5 and len(text) >= 1:  # Снизил требования
+                        valid_lines.append({
+                            'text': text,
+                            'confidence': confidence,
+                            'bbox': bbox
+                        })
+                        total_confidence += confidence
 
-                word_data.append({
-                    "text": str(text).strip(),
-                    "left": left,
-                    "right": right,
-                    "top": top,
-                    "bottom": bottom,
-                    "avg_y": (top + bottom) / 2
-                })
+                except Exception as e:
+                    continue  # Пропускаем ошибки для скорости
 
-        sorted_words = sorted(word_data, key=lambda w: w["avg_y"])
-        lines = []
-        current_line = [sorted_words[0]]
-        current_y = sorted_words[0]["avg_y"]
+            if valid_lines:
+                # Быстрое восстановление структуры
+                final_text = self._fast_reconstruct_structure(valid_lines)
 
-        for word in sorted_words[1:]:
-            # Если слово находится достаточно близко по Y, добавляем в текущую строку
-            if abs(word["avg_y"] - current_y) <= self.y_tolerance:
-                current_line.append(word)
+                avg_confidence = total_confidence / len(valid_lines)
+                config.logger.info(
+                    f"Страница {page_num + 1}: {len(valid_lines)} строк, уверенность: {avg_confidence:.3f}")
+
+                return final_text
             else:
-                # Начинаем новую строку
-                lines.append(current_line)
-                current_line = [word]
-                current_y = word["avg_y"]
+                return ""
 
-        if current_line:
-            lines.append(current_line)
+        except Exception as e:
+            config.logger.error(f"Ошибка парсинга результатов EasyOCR: {e}")
+            return ""
 
-        return lines
+    @staticmethod
+    def _fast_reconstruct_structure(lines_data: List[dict]) -> str:
+        """Быстрое восстановление структуры документа"""
+        if not lines_data:
+            return ""
+
+        try:
+            # Быстрая сортировка
+            lines_data.sort(key=lambda x: x['bbox'][0][1])
+
+            paragraphs = []
+            current_block = []
+            previous_bottom = None
+
+            for line in lines_data:
+                bbox = line['bbox']
+                current_top = bbox[0][1]
+
+                if previous_bottom is not None and current_top - previous_bottom > 20:  # Уменьшил отступ
+                    if current_block:
+                        paragraph_text = ' '.join(current_block)
+                        paragraphs.append(paragraph_text)
+                        current_block = []
+
+                current_block.append(line['text'])
+                previous_bottom = bbox[2][1]
+
+            if current_block:
+                paragraph_text = ' '.join(current_block)
+                paragraphs.append(paragraph_text)
+
+            return '\n\n'.join(paragraphs)
+
+        except:
+            # Возвращаем простой текст в случае ошибки
+            return ' '.join(item['text'] for item in lines_data)
