@@ -45,17 +45,15 @@ class RecognizedOCR:
         except Exception as e:
             config.logger.error(f"Ошибка инициализации EasyOCR: {e}")
 
-    def extract_text_from_pdf_bytes(self, data):
+    def extract_text_from_pdf_bytes(self, pdf_bytes: bytes):
         if self.reader is None:
             config.logger.error("EasyOCR не инициализирован")
             return None
 
-        pdf_bytes, publication_number = data
-
         images = convert_from_bytes(
             pdf_bytes,
             dpi=250,  # Снизил DPI для скорости, качество остается хорошим
-            fmt='JPEG',
+            fmt="JPEG",
             thread_count=4,  # Увеличил количество потоков
             use_pdftocairo=True,  # Более быстрый рендерер
             strict=False
@@ -64,9 +62,13 @@ class RecognizedOCR:
         all_text = []
         for page_num, image in enumerate(images):
             processed_image = self._fast_optimize_image(image)
-            result = self._ocr_worker(processed_image)
-            text = self._reconstruct_text(result)
-            all_text.append(text)
+
+            img_np = np.array(processed_image)
+
+            result = self._ocr_worker(img_np)
+            if result:  # Проверяем, что результат не None
+                text = self._reconstruct_text(result)
+                all_text.append(text)
 
         return "\n".join(all_text)
 
@@ -102,10 +104,10 @@ class RecognizedOCR:
             config.logger.error(f"Ошибка оптимизации изображения: {e}")
             return image
 
-    def _ocr_worker(self, processed_image):
+    def _ocr_worker(self, img_np):
         try:
             result = self.reader.readtext(
-                processed_image,
+                img_np,
                 batch_size=16,  # Сколько частиц изображения обрабатывать за один раз
                 paragraph=False,  # Группировать слова в абзацы автоматически
                 detail=1,
@@ -135,6 +137,9 @@ class RecognizedOCR:
         """
         Основной метод для восстановления текста из координат слов
         """
+        if not result:
+            return ""
+
         # Группируем слова в строки
         lines = self._group_into_lines(result)
         reconstructed_lines = (
@@ -146,6 +151,9 @@ class RecognizedOCR:
 
     def _group_into_lines(self, results):
         """Группирует слова в строки на основе Y-координат"""
+        if not results:
+            return []
+
         word_data = []
 
         for result in results:
